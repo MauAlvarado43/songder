@@ -1,0 +1,85 @@
+# Publishes a GitHub release with the signed APK whenever main has a version without a release.
+# Bump the version with bin/release.sh; pushes that keep the same version do nothing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check version
+        id: version
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          name=$(sed -n 's/^version: *\([0-9.]*\)+.*/\1/p' pubspec.yaml)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if gh release view "v$name" >/dev/null 2>&1; then
+            echo "v$name is already released; nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            # A throwaway key would publish an APK that no later version could update.
+            echo "::warning::v$name was not released: the signing secrets are missing (see CLAUDE.md, Releases)."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v5
+        if: steps.version.outputs.new == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        if: steps.version.outputs.new == 'true'
+        with:
+          channel: stable
+          flutter-version: 3.47.5
+          cache: true
+
+      - name: Test
+        if: steps.version.outputs.new == 'true'
+        run: flutter test
+
+      - name: Restore signing key
+        if: steps.version.outputs.new == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > android/upload-keystore.jks
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=upload\nstoreFile=upload-keystore.jks\n' \
+            "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
+
+      - name: Build APK
+        if: steps.version.outputs.new == 'true'
+        run: |
+          flutter build apk --release
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/songder-${{ steps.version.outputs.name }}.apk"
+
+      - name: Publish release
+        if: steps.version.outputs.new == 'true'
+        run: |
+          name=${{ steps.version.outputs.name }}
+          gh release create "v$name" "dist/songder-$name.apk" \
+            --target "$GITHUB_SHA" \
+            --title "Songder $name" \
+            --generate-notes
